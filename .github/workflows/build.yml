@@ -173,6 +173,8 @@ jobs:
 
               private var panel: View? = null
               private var playBtn: TextView? = null
+              private var scoreText: TextView? = null
+              private val ui = Handler(Looper.getMainLooper())
               private var selRoot: View? = null
 
               override fun onBind(intent: Intent?): IBinder? = null
@@ -290,22 +292,32 @@ jobs:
 
               private fun showPanel() {
                   val box = LinearLayout(this)
-                  box.orientation = LinearLayout.HORIZONTAL
+                  box.orientation = LinearLayout.VERTICAL
                   val bg = GradientDrawable()
                   bg.setColor(0xEE222222.toInt())
                   bg.cornerRadius = dp(24).toFloat()
                   box.background = bg
                   box.setPadding(dp(4), dp(2), dp(4), dp(2))
+                  val btnRow = LinearLayout(this)
+                  btnRow.orientation = LinearLayout.HORIZONTAL
 
                   val handle = makeBtn("☰") { }
                   val add = makeBtn("+ Target") { startSelection() }
                   val play = makeBtn("▶ Mulai") { toggleClicking() }
                   val close = makeBtn("✕") { stopSelf() }
                   playBtn = play
-                  box.addView(handle)
-                  box.addView(add)
-                  box.addView(play)
-                  box.addView(close)
+                  btnRow.addView(handle)
+                  btnRow.addView(add)
+                  btnRow.addView(play)
+                  btnRow.addView(close)
+                  box.addView(btnRow)
+                  val score = TextView(this)
+                  score.textSize = 11f
+                  score.setTextColor(0xFFBBBBBB.toInt())
+                  score.setPadding(dp(12), 0, dp(12), dp(6))
+                  score.visibility = View.GONE
+                  box.addView(score)
+                  scoreText = score
 
                   val lp = WindowManager.LayoutParams(
                       WindowManager.LayoutParams.WRAP_CONTENT,
@@ -357,9 +369,12 @@ jobs:
                       needReload = true
                       clicking = true
                       playBtn?.text = "■ Stop"
+                      scoreText?.text = "memindai..."
+                      scoreText?.visibility = View.VISIBLE
                   } else {
                       clicking = false
                       playBtn?.text = "▶ Mulai"
+                      scoreText?.visibility = View.GONE
                   }
               }
 
@@ -380,6 +395,7 @@ jobs:
                   if (selRoot != null) return
                   clicking = false
                   playBtn?.text = "▶ Mulai"
+                  scoreText?.visibility = View.GONE
 
                   val frozen: Mat? = synchronized(lock) { latestRgba?.clone() }
                   if (frozen == null) {
@@ -510,8 +526,12 @@ jobs:
 
               // ---------- Loop baca layar + cocokkan gambar ----------
 
-              private fun loadTemplates(): ArrayList<Mat> {
-                  val list = ArrayList<Mat>()
+              private class Tpl(val full: Mat, val small: Mat?)
+
+              private val scale = 0.5
+
+              private fun loadTemplates(): ArrayList<Tpl> {
+                  val list = ArrayList<Tpl>()
                   val files = File(filesDir, "templates").listFiles() ?: return list
                   for (f in files.sortedBy { it.name }) {
                       val bmp = BitmapFactory.decodeFile(f.absolutePath) ?: continue
@@ -520,19 +540,27 @@ jobs:
                       val g = Mat()
                       Imgproc.cvtColor(rgba, g, Imgproc.COLOR_RGBA2GRAY)
                       rgba.release()
-                      list.add(g)
+                      var small: Mat? = null
+                      if (minOf(g.cols(), g.rows()) * scale >= 16.0) {
+                          val sm = Mat()
+                          Imgproc.resize(g, sm, org.opencv.core.Size(), scale, scale, Imgproc.INTER_AREA)
+                          small = sm
+                      }
+                      list.add(Tpl(g, small))
                   }
                   return list
               }
 
               private fun loop(ir: ImageReader, w: Int, h: Int) {
-                  val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
+                  val prefs = getSharedPreferences("cfg2", Context.MODE_PRIVATE)
                   var threshold = 0.85
-                  var interval = 1000L
+                  var interval = 300L
                   var cooldown = 1500L
-                  var tpls = ArrayList<Mat>()
+                  var tpls = ArrayList<Tpl>()
+                  var tplNext = LongArray(0)
+                  var scores = DoubleArray(0)
+                  var lastText = ""
                   var nextMatch = 0L
-                  var nextAllowed = 0L
 
                   try {
                       while (alive) {
@@ -563,15 +591,22 @@ jobs:
                           if (needReload) {
                               needReload = false
                               threshold = prefs.getFloat("threshold", 0.85f).toDouble()
-                              interval = prefs.getLong("interval", 1000L)
+                              interval = prefs.getLong("interval", 300L)
                               cooldown = prefs.getLong("cooldown", 1500L)
-                              for (t in tpls) t.release()
+                              for (t in tpls) {
+                                  t.full.release()
+                                  t.small?.release()
+                              }
                               tpls = loadTemplates()
+                              tplNext = LongArray(tpls.size)
+                              scores = DoubleArray(tpls.size)
+                              lastText = ""
+                              nextMatch = 0L
                           }
 
                           if (clicking) {
                               val now = SystemClock.elapsedRealtime()
-                              if (now >= nextMatch && now >= nextAllowed) {
+                              if (now >= nextMatch) {
                                   nextMatch = now + interval
                                   val gray: Mat? = synchronized(lock) {
                                       val src = latestRgba
@@ -584,21 +619,49 @@ jobs:
                                       }
                                   }
                                   if (gray != null) {
-                                      for (t in tpls) {
-                                          if (t.cols() > gray.cols() || t.rows() > gray.rows()) continue
+                                      val grayS = Mat()
+                                      Imgproc.resize(gray, grayS, org.opencv.core.Size(), scale, scale, Imgproc.INTER_AREA)
+                                      var pick = -1
+                                      var pickX = 0f
+                                      var pickY = 0f
+                                      for (i in tpls.indices) {
+                                          if (now < tplNext[i]) continue
+                                          val t = tpls[i]
+                                          val small = t.small
+                                          val src = if (small != null) grayS else gray
+                                          val tm = small ?: t.full
+                                          if (tm.cols() > src.cols() || tm.rows() > src.rows()) continue
                                           val res = Mat()
-                                          Imgproc.matchTemplate(gray, t, res, Imgproc.TM_CCOEFF_NORMED)
+                                          Imgproc.matchTemplate(src, tm, res, Imgproc.TM_CCOEFF_NORMED)
                                           val mm = Core.minMaxLoc(res)
                                           res.release()
-                                          if (mm.maxVal >= threshold) {
-                                              val cx = (mm.maxLoc.x + t.cols() / 2.0).toFloat()
-                                              val cy = (mm.maxLoc.y + t.rows() / 2.0).toFloat()
-                                              ClickerService.instance?.tap(cx, cy)
-                                              nextAllowed = SystemClock.elapsedRealtime() + cooldown
-                                              break
+                                          scores[i] = mm.maxVal
+                                          if (pick < 0 && mm.maxVal >= threshold) {
+                                              val k = if (small != null) scale else 1.0
+                                              pickX = ((mm.maxLoc.x + tm.cols() / 2.0) / k).toFloat()
+                                              pickY = ((mm.maxLoc.y + tm.rows() / 2.0) / k).toFloat()
+                                              pick = i
                                           }
                                       }
                                       gray.release()
+                                      grayS.release()
+                                      if (pick >= 0) {
+                                          ClickerService.instance?.tap(pickX, pickY)
+                                          val t2 = SystemClock.elapsedRealtime()
+                                          tplNext[pick] = t2 + cooldown
+                                          nextMatch = t2 + 150L
+                                      }
+                                      val sb = StringBuilder()
+                                      for (i in scores.indices) {
+                                          if (i > 0) sb.append("   ")
+                                          sb.append("T").append(i + 1).append(": ")
+                                          sb.append(String.format("%.2f", scores[i]))
+                                      }
+                                      val txt = sb.toString()
+                                      if (txt != lastText) {
+                                          lastText = txt
+                                          ui.post { scoreText?.text = txt }
+                                      }
                                   }
                               }
                           }
@@ -609,7 +672,10 @@ jobs:
                   } catch (e: Exception) {
                       e.printStackTrace()
                   } finally {
-                      for (t in tpls) t.release()
+                      for (t in tpls) {
+                          t.full.release()
+                          t.small?.release()
+                      }
                   }
               }
 
@@ -755,7 +821,7 @@ jobs:
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-                  val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
+                  val prefs = getSharedPreferences("cfg2", Context.MODE_PRIVATE)
 
                   val root = LinearLayout(this)
                   root.orientation = LinearLayout.VERTICAL
@@ -782,11 +848,11 @@ jobs:
                   edThreshold = makeField(prefs.getFloat("threshold", 0.85f).toString())
                   root.addView(edThreshold)
 
-                  root.addView(makeLabel("Jeda pengecekan (milidetik)"))
-                  edInterval = makeField(prefs.getLong("interval", 1000L).toString())
+                  root.addView(makeLabel("Jeda pengecekan layar (milidetik). Makin kecil makin cepat."))
+                  edInterval = makeField(prefs.getLong("interval", 300L).toString())
                   root.addView(edInterval)
 
-                  root.addView(makeLabel("Jeda setelah klik (milidetik)"))
+                  root.addView(makeLabel("Jeda ulang klik untuk gambar yang SAMA (milidetik)"))
                   edCooldown = makeField(prefs.getLong("cooldown", 1500L).toString())
                   root.addView(edCooldown)
 
@@ -807,6 +873,8 @@ jobs:
                       "• Buka panel melayang, lalu pindah ke layar yang ada gambar targetnya.\n" +
                       "• Tekan + Target, geser/ubah ukuran kotak hijau sampai pas menutupi gambar, lalu tekan ✓.\n" +
                       "• Tekan ▶ Mulai. Gambar target akan diketuk hanya saat muncul di layar.\n" +
+                      "• Saat berjalan, panel menampilkan skor kemiripan tiap target (T1, T2, ...). Klik terjadi jika skor di atas nilai Kemiripan.\n" +
+                      "• Geser panel menjauh dari gambar target agar tidak menutupinya.\n" +
                       "• Tekan ■ Stop untuk berhenti, ✕ untuk menutup panel.\n" +
                       "• Pindahkan panel dengan menggeser tombol ☰."
                   root.addView(help)
@@ -831,9 +899,9 @@ jobs:
 
               private fun startPanel() {
                   val t = edThreshold.text.toString().toDoubleOrNull()?.toFloat() ?: 0.85f
-                  val iv = edInterval.text.toString().toDoubleOrNull()?.toLong() ?: 1000L
+                  val iv = edInterval.text.toString().toDoubleOrNull()?.toLong() ?: 300L
                   val cd = edCooldown.text.toString().toDoubleOrNull()?.toLong() ?: 1500L
-                  getSharedPreferences("cfg", Context.MODE_PRIVATE).edit()
+                  getSharedPreferences("cfg2", Context.MODE_PRIVATE).edit()
                       .putFloat("threshold", t.coerceIn(0.3f, 0.99f))
                       .putLong("interval", iv.coerceAtLeast(100L))
                       .putLong("cooldown", cd.coerceAtLeast(0L))

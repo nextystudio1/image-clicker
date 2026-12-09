@@ -1,0 +1,653 @@
+name: Build Image Clicker APK
+
+# Cukup satu file ini. Setelah di-commit, GitHub otomatis membuat project,
+# mengompilasi, dan menaruh APK di halaman Releases.
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Buat source project
+        run: |
+          mkdir -p app app/src/main app/src/main/java/com/imageclicker/app app/src/main/res/values app/src/main/res/xml
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.imageclicker.app"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.imageclicker.app"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+                  ndk {
+                      abiFilters.addAll(listOf("arm64-v8a", "armeabi-v7a"))
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("org.opencv:opencv:4.9.0")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="Image Clicker"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".CaptureService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+
+                  <service
+                      android:name=".ClickerService"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/imageclicker/app/CaptureService.kt <<'EOF'
+          package com.imageclicker.app
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.BitmapFactory
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.Icon
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.util.DisplayMetrics
+          import android.view.WindowManager
+          import org.opencv.android.OpenCVLoader
+          import org.opencv.android.Utils
+          import org.opencv.core.Core
+          import org.opencv.core.CvType
+          import org.opencv.core.Mat
+          import org.opencv.imgproc.Imgproc
+          import java.io.File
+
+          class CaptureService : Service() {
+
+              companion object {
+                  @Volatile
+                  var running = false
+                  const val ACTION_STOP = "com.imageclicker.app.STOP"
+                  const val CHANNEL = "clicker"
+              }
+
+              private var projection: MediaProjection? = null
+              private var vdisplay: VirtualDisplay? = null
+              private var reader: ImageReader? = null
+              private var worker: Thread? = null
+
+              @Volatile
+              private var alive = false
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  startInForeground()
+                  if (running) return START_NOT_STICKY
+
+                  val code = intent?.getIntExtra("code", 0) ?: 0
+                  val data: Intent? = intent?.getParcelableExtra<Intent>("data")
+                  if (data == null) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  try {
+                      begin(code, data)
+                  } catch (e: Exception) {
+                      e.printStackTrace()
+                      stopSelf()
+                  }
+                  return START_NOT_STICKY
+              }
+
+              private fun startInForeground() {
+                  val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL, "Image Clicker", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val stopIntent = Intent(this, CaptureService::class.java).setAction(ACTION_STOP)
+                  val stopPi = PendingIntent.getService(
+                      this, 0, stopIntent,
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+                  val action = Notification.Action.Builder(
+                      Icon.createWithResource(this, android.R.drawable.ic_delete), "Berhenti", stopPi
+                  ).build()
+                  val notif = Notification.Builder(this, CHANNEL)
+                      .setContentTitle("Image Clicker berjalan")
+                      .setContentText("Ketuk Berhenti untuk menghentikan")
+                      .setSmallIcon(android.R.drawable.ic_media_play)
+                      .addAction(action)
+                      .setOngoing(true)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                  } else {
+                      startForeground(1, notif)
+                  }
+              }
+
+              private fun begin(code: Int, data: Intent) {
+                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  val mp = mpm.getMediaProjection(code, data)
+                  projection = mp
+                  mp.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() {
+                          stopSelf()
+                      }
+                  }, Handler(Looper.getMainLooper()))
+
+                  val dm = DisplayMetrics()
+                  val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  wm.defaultDisplay.getRealMetrics(dm)
+                  val w = dm.widthPixels
+                  val h = dm.heightPixels
+
+                  val ir = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+                  reader = ir
+                  vdisplay = mp.createVirtualDisplay(
+                      "clicker", w, h, dm.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                      ir.surface, null, null
+                  )
+                  running = true
+                  alive = true
+                  val t = Thread { loop(ir, w, h) }
+                  worker = t
+                  t.start()
+              }
+
+              private fun loop(ir: ImageReader, w: Int, h: Int) {
+                  if (!OpenCVLoader.initLocal()) {
+                      stopSelf()
+                      return
+                  }
+                  val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
+                  val threshold = prefs.getFloat("threshold", 0.85f).toDouble()
+                  val interval = prefs.getLong("interval", 1000L)
+                  val cooldown = prefs.getLong("cooldown", 1500L)
+
+                  val tpls = ArrayList<Mat>()
+                  val files = File(filesDir, "templates").listFiles()
+                  if (files != null) {
+                      for (f in files.sortedBy { it.name }) {
+                          val bmp = BitmapFactory.decodeFile(f.absolutePath) ?: continue
+                          val rgba = Mat()
+                          Utils.bitmapToMat(bmp, rgba)
+                          val g = Mat()
+                          Imgproc.cvtColor(rgba, g, Imgproc.COLOR_RGBA2GRAY)
+                          rgba.release()
+                          tpls.add(g)
+                      }
+                  }
+
+                  var frame: Mat? = null
+                  var nextAllowed = 0L
+                  try {
+                      while (alive) {
+                          val img = ir.acquireLatestImage()
+                          if (img != null) {
+                              try {
+                                  val plane = img.planes[0]
+                                  val rowStride = plane.rowStride
+                                  val pixStride = plane.pixelStride
+                                  val buf = plane.buffer
+                                  val bytes = ByteArray(buf.remaining())
+                                  buf.get(bytes)
+                                  val full = Mat(h, rowStride / pixStride, CvType.CV_8UC4)
+                                  full.put(0, 0, bytes)
+                                  val sub = full.submat(0, h, 0, w)
+                                  val gray = Mat()
+                                  Imgproc.cvtColor(sub, gray, Imgproc.COLOR_RGBA2GRAY)
+                                  sub.release()
+                                  full.release()
+                                  frame?.release()
+                                  frame = gray
+                              } finally {
+                                  img.close()
+                              }
+                          }
+
+                          val f = frame
+                          val now = SystemClock.elapsedRealtime()
+                          if (f != null && now >= nextAllowed) {
+                              for (t in tpls) {
+                                  if (t.cols() > f.cols() || t.rows() > f.rows()) continue
+                                  val res = Mat()
+                                  Imgproc.matchTemplate(f, t, res, Imgproc.TM_CCOEFF_NORMED)
+                                  val mm = Core.minMaxLoc(res)
+                                  res.release()
+                                  if (mm.maxVal >= threshold) {
+                                      val cx = (mm.maxLoc.x + t.cols() / 2.0).toFloat()
+                                      val cy = (mm.maxLoc.y + t.rows() / 2.0).toFloat()
+                                      ClickerService.instance?.tap(cx, cy)
+                                      nextAllowed = SystemClock.elapsedRealtime() + cooldown
+                                      break
+                                  }
+                              }
+                          }
+                          Thread.sleep(interval)
+                      }
+                  } catch (e: InterruptedException) {
+                      // dihentikan
+                  } catch (e: Exception) {
+                      e.printStackTrace()
+                  } finally {
+                      frame?.release()
+                      for (t in tpls) t.release()
+                  }
+              }
+
+              override fun onDestroy() {
+                  alive = false
+                  worker?.interrupt()
+                  try { vdisplay?.release() } catch (e: Exception) { }
+                  try { reader?.close() } catch (e: Exception) { }
+                  try { projection?.stop() } catch (e: Exception) { }
+                  vdisplay = null
+                  reader = null
+                  projection = null
+                  running = false
+                  super.onDestroy()
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/imageclicker/app/ClickerService.kt <<'EOF'
+          package com.imageclicker.app
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Intent
+          import android.graphics.Path
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.accessibility.AccessibilityEvent
+
+          class ClickerService : AccessibilityService() {
+
+              companion object {
+                  @Volatile
+                  var instance: ClickerService? = null
+              }
+
+              private val main = Handler(Looper.getMainLooper())
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  instance = this
+              }
+
+              override fun onUnbind(intent: Intent?): Boolean {
+                  instance = null
+                  return super.onUnbind(intent)
+              }
+
+              override fun onDestroy() {
+                  instance = null
+                  super.onDestroy()
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+              override fun onInterrupt() {}
+
+              fun tap(x: Float, y: Float) {
+                  main.post {
+                      val path = Path()
+                      path.moveTo(x, y)
+                      val stroke = GestureDescription.StrokeDescription(path, 0, 60)
+                      val gesture = GestureDescription.Builder().addStroke(stroke).build()
+                      dispatchGesture(gesture, null, null)
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/imageclicker/app/MainActivity.kt <<'EOF'
+          package com.imageclicker.app
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.io.File
+          import java.io.FileOutputStream
+
+          class MainActivity : Activity() {
+
+              private lateinit var status: TextView
+              private lateinit var edThreshold: EditText
+              private lateinit var edInterval: EditText
+              private lateinit var edCooldown: EditText
+
+              private val reqPick = 11
+              private val reqCapture = 12
+              private val reqNotif = 13
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun toast(s: String) {
+                  Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+              }
+
+              private fun makeButton(text: String, onClick: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = text
+                  b.setOnClickListener { onClick() }
+                  return b
+              }
+
+              private fun makeLabel(text: String): TextView {
+                  val t = TextView(this)
+                  t.text = text
+                  t.setPadding(0, dp(12), 0, dp(2))
+                  return t
+              }
+
+              private fun makeField(value: String): EditText {
+                  val e = EditText(this)
+                  e.setText(value)
+                  e.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                  return e
+              }
+
+              private fun templatesDir(): File {
+                  val d = File(filesDir, "templates")
+                  d.mkdirs()
+                  return d
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(dp(20), dp(24), dp(20), dp(24))
+
+                  val title = TextView(this)
+                  title.text = "Image Clicker"
+                  title.textSize = 24f
+                  root.addView(title)
+
+                  status = TextView(this)
+                  status.setPadding(0, dp(8), 0, dp(8))
+                  root.addView(status)
+
+                  root.addView(makeButton("1. Aktifkan Izin Aksesibilitas") {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  })
+                  root.addView(makeButton("2. Tambah gambar target") { pickImage() })
+                  root.addView(makeButton("Hapus semua target") { clearTemplates() })
+
+                  root.addView(makeLabel("Kemiripan (0.5 - 0.99). Naikkan jika salah klik."))
+                  edThreshold = makeField(prefs.getFloat("threshold", 0.85f).toString())
+                  root.addView(edThreshold)
+
+                  root.addView(makeLabel("Jeda pengecekan (milidetik)"))
+                  edInterval = makeField(prefs.getLong("interval", 1000L).toString())
+                  root.addView(edInterval)
+
+                  root.addView(makeLabel("Jeda setelah klik (milidetik)"))
+                  edCooldown = makeField(prefs.getLong("cooldown", 1500L).toString())
+                  root.addView(edCooldown)
+
+                  root.addView(makeButton("3. MULAI") { startClicker() })
+                  root.addView(makeButton("BERHENTI") {
+                      stopService(Intent(this, CaptureService::class.java))
+                      status.postDelayed({ refresh() }, 600)
+                  })
+
+                  val scroll = ScrollView(this)
+                  scroll.addView(root)
+                  setContentView(scroll)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              private fun refresh() {
+                  val files = templatesDir().listFiles()
+                  val n = files?.count { it.extension == "png" } ?: 0
+                  val acc = if (ClickerService.instance != null) "AKTIF" else "belum aktif"
+                  val run = if (CaptureService.running) "BERJALAN" else "berhenti"
+                  status.text = "Aksesibilitas: $acc\nGambar target: $n\nStatus: $run"
+              }
+
+              private fun pickImage() {
+                  val i = Intent(Intent.ACTION_GET_CONTENT)
+                  i.type = "image/*"
+                  startActivityForResult(Intent.createChooser(i, "Pilih gambar target"), reqPick)
+              }
+
+              private fun clearTemplates() {
+                  templatesDir().listFiles()?.forEach { it.delete() }
+                  toast("Semua target dihapus")
+                  refresh()
+              }
+
+              private fun saveTemplate(data: Intent) {
+                  val uri = data.data ?: return
+                  try {
+                      val input = contentResolver.openInputStream(uri)
+                      val bmp = BitmapFactory.decodeStream(input)
+                      input?.close()
+                      if (bmp == null) {
+                          toast("Gagal membaca gambar")
+                          return
+                      }
+                      val f = File(templatesDir(), "t_" + System.currentTimeMillis() + ".png")
+                      val out = FileOutputStream(f)
+                      bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                      out.close()
+                      toast("Target ditambahkan (" + bmp.width + "x" + bmp.height + ")")
+                  } catch (e: Exception) {
+                      toast("Error: " + e.message)
+                  }
+                  refresh()
+              }
+
+              private fun startClicker() {
+                  val t = edThreshold.text.toString().toDoubleOrNull()?.toFloat() ?: 0.85f
+                  val iv = edInterval.text.toString().toDoubleOrNull()?.toLong() ?: 1000L
+                  val cd = edCooldown.text.toString().toDoubleOrNull()?.toLong() ?: 1500L
+                  getSharedPreferences("cfg", Context.MODE_PRIVATE).edit()
+                      .putFloat("threshold", t.coerceIn(0.3f, 0.99f))
+                      .putLong("interval", iv.coerceAtLeast(100L))
+                      .putLong("cooldown", cd.coerceAtLeast(0L))
+                      .apply()
+
+                  if (CaptureService.running) {
+                      toast("Sudah berjalan. Tekan BERHENTI dulu jika ingin mengubah pengaturan.")
+                      return
+                  }
+                  if (ClickerService.instance == null) {
+                      toast("Aktifkan izin Aksesibilitas dulu (langkah 1)")
+                      return
+                  }
+                  val files = templatesDir().listFiles()
+                  if (files == null || files.isEmpty()) {
+                      toast("Tambah gambar target dulu (langkah 2)")
+                      return
+                  }
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), reqNotif)
+                      toast("Izinkan notifikasi, lalu tekan MULAI lagi")
+                      return
+                  }
+                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  startActivityForResult(mpm.createScreenCaptureIntent(), reqCapture)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (resultCode != RESULT_OK || data == null) return
+                  if (requestCode == reqPick) {
+                      saveTemplate(data)
+                  } else if (requestCode == reqCapture) {
+                      val svc = Intent(this, CaptureService::class.java)
+                      svc.putExtra("code", resultCode)
+                      svc.putExtra("data", data)
+                      startForegroundService(svc)
+                      status.postDelayed({ refresh() }, 800)
+                      toast("Berjalan. Buka layar yang ada gambar targetnya.")
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="acc_desc">Dipakai Image Clicker untuk mengetuk layar saat gambar target terdeteksi.</string>
+          </resources>
+          EOF
+          cat > app/src/main/res/xml/accessibility_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault"
+              android:canPerformGestures="true"
+              android:description="@string/acc_desc"
+              android:notificationTimeout="100" />
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "ImageClicker"
+          include(":app")
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ImageClicker-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Rilis APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk ImageClicker.apk
+          gh release create "v${{ github.run_number }}" ImageClicker.apk --title "Image Clicker v${{ github.run_number }}" --notes "APK siap install"

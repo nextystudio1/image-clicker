@@ -59,6 +59,7 @@ jobs:
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
               <application
                   android:allowBackup="false"
@@ -104,8 +105,11 @@ jobs:
           import android.content.Context
           import android.content.Intent
           import android.content.pm.ServiceInfo
+          import android.graphics.Bitmap
           import android.graphics.BitmapFactory
+          import android.graphics.Color
           import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
           import android.graphics.drawable.Icon
           import android.hardware.display.DisplayManager
           import android.hardware.display.VirtualDisplay
@@ -117,8 +121,16 @@ jobs:
           import android.os.IBinder
           import android.os.Looper
           import android.os.SystemClock
+          import android.provider.Settings
           import android.util.DisplayMetrics
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
           import android.view.WindowManager
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
           import org.opencv.android.OpenCVLoader
           import org.opencv.android.Utils
           import org.opencv.core.Core
@@ -126,6 +138,7 @@ jobs:
           import org.opencv.core.Mat
           import org.opencv.imgproc.Imgproc
           import java.io.File
+          import java.io.FileOutputStream
 
           class CaptureService : Service() {
 
@@ -136,15 +149,39 @@ jobs:
                   const val CHANNEL = "clicker"
               }
 
+              private val wm: WindowManager by lazy {
+                  getSystemService(Context.WINDOW_SERVICE) as WindowManager
+              }
+
               private var projection: MediaProjection? = null
               private var vdisplay: VirtualDisplay? = null
               private var reader: ImageReader? = null
               private var worker: Thread? = null
 
+              private val lock = Any()
+              private var latestRgba: Mat? = null
+              private var frozenFrame: Mat? = null
+
               @Volatile
               private var alive = false
 
+              @Volatile
+              private var clicking = false
+
+              @Volatile
+              private var needReload = true
+
+              private var panel: View? = null
+              private var playBtn: TextView? = null
+              private var selRoot: View? = null
+
               override fun onBind(intent: Intent?): IBinder? = null
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun toast(s: String) {
+                  Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+              }
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
                   if (intent?.action == ACTION_STOP) {
@@ -164,6 +201,7 @@ jobs:
                       begin(code, data)
                   } catch (e: Exception) {
                       e.printStackTrace()
+                      toast("Gagal memulai: " + e.message)
                       stopSelf()
                   }
                   return START_NOT_STICKY
@@ -180,11 +218,11 @@ jobs:
                       PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                   )
                   val action = Notification.Action.Builder(
-                      Icon.createWithResource(this, android.R.drawable.ic_delete), "Berhenti", stopPi
+                      Icon.createWithResource(this, android.R.drawable.ic_delete), "Tutup", stopPi
                   ).build()
                   val notif = Notification.Builder(this, CHANNEL)
-                      .setContentTitle("Image Clicker berjalan")
-                      .setContentText("Ketuk Berhenti untuk menghentikan")
+                      .setContentTitle("Image Clicker aktif")
+                      .setContentText("Panel melayang tampil di layar")
                       .setSmallIcon(android.R.drawable.ic_media_play)
                       .addAction(action)
                       .setOngoing(true)
@@ -197,6 +235,17 @@ jobs:
               }
 
               private fun begin(code: Int, data: Intent) {
+                  if (!Settings.canDrawOverlays(this)) {
+                      toast("Izinkan 'tampil di atas aplikasi lain' dulu (langkah 2)")
+                      stopSelf()
+                      return
+                  }
+                  if (!OpenCVLoader.initLocal()) {
+                      toast("Gagal memuat OpenCV")
+                      stopSelf()
+                      return
+                  }
+
                   val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                   val mp = mpm.getMediaProjection(code, data)
                   projection = mp
@@ -207,7 +256,6 @@ jobs:
                   }, Handler(Looper.getMainLooper()))
 
                   val dm = DisplayMetrics()
-                  val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
                   wm.defaultDisplay.getRealMetrics(dm)
                   val w = dm.widthPixels
                   val h = dm.heightPixels
@@ -219,6 +267,8 @@ jobs:
                       DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                       ir.surface, null, null
                   )
+
+                  showPanel()
                   running = true
                   alive = true
                   val t = Thread { loop(ir, w, h) }
@@ -226,32 +276,264 @@ jobs:
                   t.start()
               }
 
-              private fun loop(ir: ImageReader, w: Int, h: Int) {
-                  if (!OpenCVLoader.initLocal()) {
-                      stopSelf()
+              // ---------- Panel melayang ----------
+
+              private fun makeBtn(text: String, onClick: () -> Unit): TextView {
+                  val t = TextView(this)
+                  t.text = text
+                  t.setTextColor(Color.WHITE)
+                  t.textSize = 15f
+                  t.setPadding(dp(12), dp(10), dp(12), dp(10))
+                  t.setOnClickListener { onClick() }
+                  return t
+              }
+
+              private fun showPanel() {
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.HORIZONTAL
+                  val bg = GradientDrawable()
+                  bg.setColor(0xEE222222.toInt())
+                  bg.cornerRadius = dp(24).toFloat()
+                  box.background = bg
+                  box.setPadding(dp(4), dp(2), dp(4), dp(2))
+
+                  val handle = makeBtn("☰") { }
+                  val add = makeBtn("+ Target") { startSelection() }
+                  val play = makeBtn("▶ Mulai") { toggleClicking() }
+                  val close = makeBtn("✕") { stopSelf() }
+                  playBtn = play
+                  box.addView(handle)
+                  box.addView(add)
+                  box.addView(play)
+                  box.addView(close)
+
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  lp.x = dp(16)
+                  lp.y = dp(140)
+
+                  var startX = 0
+                  var startY = 0
+                  var touchX = 0f
+                  var touchY = 0f
+                  handle.setOnTouchListener { _, e ->
+                      when (e.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              startX = lp.x
+                              startY = lp.y
+                              touchX = e.rawX
+                              touchY = e.rawY
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              lp.x = startX + (e.rawX - touchX).toInt()
+                              lp.y = startY + (e.rawY - touchY).toInt()
+                              wm.updateViewLayout(box, lp)
+                          }
+                      }
+                      true
+                  }
+
+                  wm.addView(box, lp)
+                  panel = box
+              }
+
+              private fun templateCount(): Int {
+                  val files = File(filesDir, "templates").listFiles()
+                  return files?.size ?: 0
+              }
+
+              private fun toggleClicking() {
+                  if (!clicking) {
+                      if (templateCount() == 0) {
+                          toast("Belum ada target. Tekan + Target dulu.")
+                          return
+                      }
+                      needReload = true
+                      clicking = true
+                      playBtn?.text = "■ Stop"
+                  } else {
+                      clicking = false
+                      playBtn?.text = "▶ Mulai"
+                  }
+              }
+
+              // ---------- Pilih area target di layar ----------
+
+              private fun iconBtn(text: String, color: Int, onClick: () -> Unit): TextView {
+                  val t = TextView(this)
+                  t.text = text
+                  t.textSize = 30f
+                  t.setTextColor(color)
+                  t.gravity = Gravity.CENTER
+                  t.setPadding(dp(18), dp(6), dp(18), dp(6))
+                  t.setOnClickListener { onClick() }
+                  return t
+              }
+
+              private fun startSelection() {
+                  if (selRoot != null) return
+                  clicking = false
+                  playBtn?.text = "▶ Mulai"
+
+                  val frozen: Mat? = synchronized(lock) { latestRgba?.clone() }
+                  if (frozen == null) {
+                      toast("Layar belum terbaca, coba lagi sebentar")
                       return
                   }
-                  val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
-                  val threshold = prefs.getFloat("threshold", 0.85f).toDouble()
-                  val interval = prefs.getLong("interval", 1000L)
-                  val cooldown = prefs.getLong("cooldown", 1500L)
+                  frozenFrame = frozen
+                  panel?.visibility = View.GONE
 
-                  val tpls = ArrayList<Mat>()
-                  val files = File(filesDir, "templates").listFiles()
-                  if (files != null) {
-                      for (f in files.sortedBy { it.name }) {
-                          val bmp = BitmapFactory.decodeFile(f.absolutePath) ?: continue
-                          val rgba = Mat()
-                          Utils.bitmapToMat(bmp, rgba)
-                          val g = Mat()
-                          Imgproc.cvtColor(rgba, g, Imgproc.COLOR_RGBA2GRAY)
-                          rgba.release()
-                          tpls.add(g)
+                  val root = FrameLayout(this)
+                  val sel = SelectionView(this)
+
+                  val info = TextView(this)
+                  info.textSize = 22f
+                  info.setTextColor(Color.BLACK)
+                  info.setPadding(dp(16), dp(10), dp(16), dp(4))
+
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  val bg = GradientDrawable()
+                  bg.setColor(Color.WHITE)
+                  bg.setStroke(dp(2), Color.DKGRAY)
+                  bg.cornerRadius = dp(4).toFloat()
+                  box.background = bg
+                  box.isClickable = true
+
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.HORIZONTAL
+                  row.addView(iconBtn("↻", 0xFF2F80C8.toInt()) { sel.resetRect() })
+                  row.addView(iconBtn("✕", 0xFFC0182A.toInt()) { endSelection() })
+                  row.addView(iconBtn("✓", 0xFF2EAD5B.toInt()) { confirmSelection(sel) })
+                  box.addView(info)
+                  box.addView(row)
+
+                  val boxLp = FrameLayout.LayoutParams(
+                      FrameLayout.LayoutParams.WRAP_CONTENT,
+                      FrameLayout.LayoutParams.WRAP_CONTENT,
+                      Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                  )
+                  boxLp.bottomMargin = dp(90)
+
+                  root.addView(
+                      sel,
+                      FrameLayout.LayoutParams(
+                          FrameLayout.LayoutParams.MATCH_PARENT,
+                          FrameLayout.LayoutParams.MATCH_PARENT
+                      )
+                  )
+                  root.addView(box, boxLp)
+
+                  sel.onChange = {
+                      val r = sel.screenRect()
+                      info.text = "X: " + r[0] + "  Y: " + r[1] + "\nW: " + r[2] + "  H: " + r[3]
+                      val wantTop = sel.rect.centerY() > sel.height / 2f
+                      val g = if (wantTop) {
+                          Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                      } else {
+                          Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                      }
+                      if (boxLp.gravity != g) {
+                          boxLp.gravity = g
+                          boxLp.topMargin = if (wantTop) dp(90) else 0
+                          boxLp.bottomMargin = if (wantTop) 0 else dp(90)
+                          box.layoutParams = boxLp
                       }
                   }
 
-                  var frame: Mat? = null
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  if (Build.VERSION.SDK_INT >= 28) {
+                      lp.layoutInDisplayCutoutMode =
+                          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                  }
+                  wm.addView(root, lp)
+                  selRoot = root
+              }
+
+              private fun endSelection() {
+                  try {
+                      selRoot?.let { wm.removeView(it) }
+                  } catch (e: Exception) {
+                  }
+                  selRoot = null
+                  frozenFrame?.release()
+                  frozenFrame = null
+                  panel?.visibility = View.VISIBLE
+              }
+
+              private fun confirmSelection(sel: SelectionView) {
+                  val r = sel.screenRect()
+                  val frame = frozenFrame
+                  if (frame != null) {
+                      val x = r[0].coerceIn(0, frame.cols() - 1)
+                      val y = r[1].coerceIn(0, frame.rows() - 1)
+                      val cw = minOf(r[2], frame.cols() - x)
+                      val ch = minOf(r[3], frame.rows() - y)
+                      if (cw >= 8 && ch >= 8) {
+                          try {
+                              val roi = Mat(frame, org.opencv.core.Rect(x, y, cw, ch))
+                              val copy = roi.clone()
+                              val bmp = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
+                              Utils.matToBitmap(copy, bmp)
+                              roi.release()
+                              copy.release()
+                              val dir = File(filesDir, "templates")
+                              dir.mkdirs()
+                              val out = FileOutputStream(File(dir, "t_" + System.currentTimeMillis() + ".png"))
+                              bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                              out.close()
+                              needReload = true
+                              toast("Target ditambahkan (" + cw + " x " + ch + "). Tekan Mulai.")
+                          } catch (e: Exception) {
+                              toast("Gagal menyimpan: " + e.message)
+                          }
+                      } else {
+                          toast("Area terlalu kecil")
+                      }
+                  }
+                  endSelection()
+              }
+
+              // ---------- Loop baca layar + cocokkan gambar ----------
+
+              private fun loadTemplates(): ArrayList<Mat> {
+                  val list = ArrayList<Mat>()
+                  val files = File(filesDir, "templates").listFiles() ?: return list
+                  for (f in files.sortedBy { it.name }) {
+                      val bmp = BitmapFactory.decodeFile(f.absolutePath) ?: continue
+                      val rgba = Mat()
+                      Utils.bitmapToMat(bmp, rgba)
+                      val g = Mat()
+                      Imgproc.cvtColor(rgba, g, Imgproc.COLOR_RGBA2GRAY)
+                      rgba.release()
+                      list.add(g)
+                  }
+                  return list
+              }
+
+              private fun loop(ir: ImageReader, w: Int, h: Int) {
+                  val prefs = getSharedPreferences("cfg", Context.MODE_PRIVATE)
+                  var threshold = 0.85
+                  var interval = 1000L
+                  var cooldown = 1500L
+                  var tpls = ArrayList<Mat>()
+                  var nextMatch = 0L
                   var nextAllowed = 0L
+
                   try {
                       while (alive) {
                           val img = ir.acquireLatestImage()
@@ -266,56 +548,91 @@ jobs:
                                   val full = Mat(h, rowStride / pixStride, CvType.CV_8UC4)
                                   full.put(0, 0, bytes)
                                   val sub = full.submat(0, h, 0, w)
-                                  val gray = Mat()
-                                  Imgproc.cvtColor(sub, gray, Imgproc.COLOR_RGBA2GRAY)
+                                  val rgba = sub.clone()
                                   sub.release()
                                   full.release()
-                                  frame?.release()
-                                  frame = gray
+                                  synchronized(lock) {
+                                      latestRgba?.release()
+                                      latestRgba = rgba
+                                  }
                               } finally {
                                   img.close()
                               }
                           }
 
-                          val f = frame
-                          val now = SystemClock.elapsedRealtime()
-                          if (f != null && now >= nextAllowed) {
-                              for (t in tpls) {
-                                  if (t.cols() > f.cols() || t.rows() > f.rows()) continue
-                                  val res = Mat()
-                                  Imgproc.matchTemplate(f, t, res, Imgproc.TM_CCOEFF_NORMED)
-                                  val mm = Core.minMaxLoc(res)
-                                  res.release()
-                                  if (mm.maxVal >= threshold) {
-                                      val cx = (mm.maxLoc.x + t.cols() / 2.0).toFloat()
-                                      val cy = (mm.maxLoc.y + t.rows() / 2.0).toFloat()
-                                      ClickerService.instance?.tap(cx, cy)
-                                      nextAllowed = SystemClock.elapsedRealtime() + cooldown
-                                      break
+                          if (needReload) {
+                              needReload = false
+                              threshold = prefs.getFloat("threshold", 0.85f).toDouble()
+                              interval = prefs.getLong("interval", 1000L)
+                              cooldown = prefs.getLong("cooldown", 1500L)
+                              for (t in tpls) t.release()
+                              tpls = loadTemplates()
+                          }
+
+                          if (clicking) {
+                              val now = SystemClock.elapsedRealtime()
+                              if (now >= nextMatch && now >= nextAllowed) {
+                                  nextMatch = now + interval
+                                  val gray: Mat? = synchronized(lock) {
+                                      val src = latestRgba
+                                      if (src == null) {
+                                          null
+                                      } else {
+                                          val g = Mat()
+                                          Imgproc.cvtColor(src, g, Imgproc.COLOR_RGBA2GRAY)
+                                          g
+                                      }
+                                  }
+                                  if (gray != null) {
+                                      for (t in tpls) {
+                                          if (t.cols() > gray.cols() || t.rows() > gray.rows()) continue
+                                          val res = Mat()
+                                          Imgproc.matchTemplate(gray, t, res, Imgproc.TM_CCOEFF_NORMED)
+                                          val mm = Core.minMaxLoc(res)
+                                          res.release()
+                                          if (mm.maxVal >= threshold) {
+                                              val cx = (mm.maxLoc.x + t.cols() / 2.0).toFloat()
+                                              val cy = (mm.maxLoc.y + t.rows() / 2.0).toFloat()
+                                              ClickerService.instance?.tap(cx, cy)
+                                              nextAllowed = SystemClock.elapsedRealtime() + cooldown
+                                              break
+                                          }
+                                      }
+                                      gray.release()
                                   }
                               }
                           }
-                          Thread.sleep(interval)
+                          Thread.sleep(100)
                       }
                   } catch (e: InterruptedException) {
                       // dihentikan
                   } catch (e: Exception) {
                       e.printStackTrace()
                   } finally {
-                      frame?.release()
                       for (t in tpls) t.release()
                   }
               }
 
               override fun onDestroy() {
                   alive = false
+                  clicking = false
                   worker?.interrupt()
+                  try { panel?.let { wm.removeView(it) } } catch (e: Exception) { }
+                  try { selRoot?.let { wm.removeView(it) } } catch (e: Exception) { }
+                  panel = null
+                  selRoot = null
                   try { vdisplay?.release() } catch (e: Exception) { }
                   try { reader?.close() } catch (e: Exception) { }
                   try { projection?.stop() } catch (e: Exception) { }
                   vdisplay = null
                   reader = null
                   projection = null
+                  synchronized(lock) {
+                      latestRgba?.release()
+                      latestRgba = null
+                  }
+                  frozenFrame?.release()
+                  frozenFrame = null
                   running = false
                   super.onDestroy()
               }
@@ -379,9 +696,8 @@ jobs:
           import android.content.Context
           import android.content.Intent
           import android.content.pm.PackageManager
-          import android.graphics.Bitmap
-          import android.graphics.BitmapFactory
           import android.media.projection.MediaProjectionManager
+          import android.net.Uri
           import android.os.Build
           import android.os.Bundle
           import android.provider.Settings
@@ -393,7 +709,6 @@ jobs:
           import android.widget.TextView
           import android.widget.Toast
           import java.io.File
-          import java.io.FileOutputStream
 
           class MainActivity : Activity() {
 
@@ -402,7 +717,6 @@ jobs:
               private lateinit var edInterval: EditText
               private lateinit var edCooldown: EditText
 
-              private val reqPick = 11
               private val reqCapture = 12
               private val reqNotif = 13
 
@@ -459,8 +773,10 @@ jobs:
                   root.addView(makeButton("1. Aktifkan Izin Aksesibilitas") {
                       startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                   })
-                  root.addView(makeButton("2. Tambah gambar target") { pickImage() })
-                  root.addView(makeButton("Hapus semua target") { clearTemplates() })
+                  root.addView(makeButton("2. Izinkan tampil di atas aplikasi lain") {
+                      val i = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + packageName))
+                      startActivity(i)
+                  })
 
                   root.addView(makeLabel("Kemiripan (0.5 - 0.99). Naikkan jika salah klik."))
                   edThreshold = makeField(prefs.getFloat("threshold", 0.85f).toString())
@@ -474,11 +790,26 @@ jobs:
                   edCooldown = makeField(prefs.getLong("cooldown", 1500L).toString())
                   root.addView(edCooldown)
 
-                  root.addView(makeButton("3. MULAI") { startClicker() })
-                  root.addView(makeButton("BERHENTI") {
+                  root.addView(makeButton("3. BUKA PANEL MELAYANG") { startPanel() })
+                  root.addView(makeButton("Tutup panel") {
                       stopService(Intent(this, CaptureService::class.java))
                       status.postDelayed({ refresh() }, 600)
                   })
+                  root.addView(makeButton("Hapus semua target") {
+                      templatesDir().listFiles()?.forEach { it.delete() }
+                      toast("Semua target dihapus")
+                      refresh()
+                  })
+
+                  val help = TextView(this)
+                  help.setPadding(0, dp(16), 0, 0)
+                  help.text = "Cara pakai:\n" +
+                      "• Buka panel melayang, lalu pindah ke layar yang ada gambar targetnya.\n" +
+                      "• Tekan + Target, geser/ubah ukuran kotak hijau sampai pas menutupi gambar, lalu tekan ✓.\n" +
+                      "• Tekan ▶ Mulai. Gambar target akan diketuk hanya saat muncul di layar.\n" +
+                      "• Tekan ■ Stop untuk berhenti, ✕ untuk menutup panel.\n" +
+                      "• Pindahkan panel dengan menggeser tombol ☰."
+                  root.addView(help)
 
                   val scroll = ScrollView(this)
                   scroll.addView(root)
@@ -491,47 +822,14 @@ jobs:
               }
 
               private fun refresh() {
-                  val files = templatesDir().listFiles()
-                  val n = files?.count { it.extension == "png" } ?: 0
+                  val n = templatesDir().listFiles()?.size ?: 0
                   val acc = if (ClickerService.instance != null) "AKTIF" else "belum aktif"
-                  val run = if (CaptureService.running) "BERJALAN" else "berhenti"
-                  status.text = "Aksesibilitas: $acc\nGambar target: $n\nStatus: $run"
+                  val ov = if (Settings.canDrawOverlays(this)) "diizinkan" else "belum diizinkan"
+                  val run = if (CaptureService.running) "TAMPIL" else "tertutup"
+                  status.text = "Aksesibilitas: $acc\nTampil di atas aplikasi: $ov\nGambar target: $n\nPanel: $run"
               }
 
-              private fun pickImage() {
-                  val i = Intent(Intent.ACTION_GET_CONTENT)
-                  i.type = "image/*"
-                  startActivityForResult(Intent.createChooser(i, "Pilih gambar target"), reqPick)
-              }
-
-              private fun clearTemplates() {
-                  templatesDir().listFiles()?.forEach { it.delete() }
-                  toast("Semua target dihapus")
-                  refresh()
-              }
-
-              private fun saveTemplate(data: Intent) {
-                  val uri = data.data ?: return
-                  try {
-                      val input = contentResolver.openInputStream(uri)
-                      val bmp = BitmapFactory.decodeStream(input)
-                      input?.close()
-                      if (bmp == null) {
-                          toast("Gagal membaca gambar")
-                          return
-                      }
-                      val f = File(templatesDir(), "t_" + System.currentTimeMillis() + ".png")
-                      val out = FileOutputStream(f)
-                      bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-                      out.close()
-                      toast("Target ditambahkan (" + bmp.width + "x" + bmp.height + ")")
-                  } catch (e: Exception) {
-                      toast("Error: " + e.message)
-                  }
-                  refresh()
-              }
-
-              private fun startClicker() {
+              private fun startPanel() {
                   val t = edThreshold.text.toString().toDoubleOrNull()?.toFloat() ?: 0.85f
                   val iv = edInterval.text.toString().toDoubleOrNull()?.toLong() ?: 1000L
                   val cd = edCooldown.text.toString().toDoubleOrNull()?.toLong() ?: 1500L
@@ -542,23 +840,22 @@ jobs:
                       .apply()
 
                   if (CaptureService.running) {
-                      toast("Sudah berjalan. Tekan BERHENTI dulu jika ingin mengubah pengaturan.")
+                      toast("Panel sudah tampil. Tutup dulu jika ingin mengubah pengaturan.")
                       return
                   }
                   if (ClickerService.instance == null) {
                       toast("Aktifkan izin Aksesibilitas dulu (langkah 1)")
                       return
                   }
-                  val files = templatesDir().listFiles()
-                  if (files == null || files.isEmpty()) {
-                      toast("Tambah gambar target dulu (langkah 2)")
+                  if (!Settings.canDrawOverlays(this)) {
+                      toast("Izinkan tampil di atas aplikasi lain dulu (langkah 2)")
                       return
                   }
                   if (Build.VERSION.SDK_INT >= 33 &&
                       checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                   ) {
                       requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), reqNotif)
-                      toast("Izinkan notifikasi, lalu tekan MULAI lagi")
+                      toast("Izinkan notifikasi, lalu tekan tombol 3 lagi")
                       return
                   }
                   val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -569,16 +866,161 @@ jobs:
               override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
                   super.onActivityResult(requestCode, resultCode, data)
                   if (resultCode != RESULT_OK || data == null) return
-                  if (requestCode == reqPick) {
-                      saveTemplate(data)
-                  } else if (requestCode == reqCapture) {
+                  if (requestCode == reqCapture) {
                       val svc = Intent(this, CaptureService::class.java)
                       svc.putExtra("code", resultCode)
                       svc.putExtra("data", data)
                       startForegroundService(svc)
-                      status.postDelayed({ refresh() }, 800)
-                      toast("Berjalan. Buka layar yang ada gambar targetnya.")
+                      moveTaskToBack(true)
                   }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/imageclicker/app/SelectionView.kt <<'EOF'
+          package com.imageclicker.app
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Paint
+          import android.graphics.RectF
+          import android.view.MotionEvent
+          import android.view.View
+
+          class SelectionView(context: Context) : View(context) {
+
+              val rect = RectF()
+              var onChange: (() -> Unit)? = null
+
+              private val density = context.resources.displayMetrics.density
+              private val minSize = 24f * density
+              private val hitRadius = 44f * density
+              private val teal = 0xFF1DE9B6.toInt()
+
+              private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val fillPaint = Paint()
+              private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+              private var mode = 0
+              private var lastX = 0f
+              private var lastY = 0f
+
+              init {
+                  strokePaint.style = Paint.Style.STROKE
+                  strokePaint.strokeWidth = 3f * density
+                  strokePaint.color = teal
+                  fillPaint.style = Paint.Style.FILL
+                  fillPaint.color = 0x221DE9B6
+                  handlePaint.style = Paint.Style.FILL
+                  handlePaint.color = teal
+              }
+
+              private fun clamp(v: Float, lo: Float, hi: Float): Float {
+                  if (hi < lo) return lo
+                  if (v < lo) return lo
+                  if (v > hi) return hi
+                  return v
+              }
+
+              fun resetRect() {
+                  val w = width.toFloat()
+                  val h = height.toFloat()
+                  rect.set(w * 0.3f, h * 0.4f, w * 0.7f, h * 0.55f)
+                  invalidate()
+                  onChange?.invoke()
+              }
+
+              // x, y, lebar, tinggi dalam koordinat layar
+              fun screenRect(): IntArray {
+                  val loc = IntArray(2)
+                  getLocationOnScreen(loc)
+                  return intArrayOf(
+                      (rect.left + loc[0]).toInt(),
+                      (rect.top + loc[1]).toInt(),
+                      rect.width().toInt(),
+                      rect.height().toInt()
+                  )
+              }
+
+              override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+                  super.onSizeChanged(w, h, oldw, oldh)
+                  if (rect.isEmpty()) resetRect()
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  canvas.drawRect(rect, fillPaint)
+                  canvas.drawRect(rect, strokePaint)
+                  val r = 8f * density
+                  canvas.drawCircle(rect.left, rect.top, r, handlePaint)
+                  canvas.drawCircle(rect.right, rect.top, r, handlePaint)
+                  canvas.drawCircle(rect.left, rect.bottom, r, handlePaint)
+                  canvas.drawCircle(rect.right, rect.bottom, r, handlePaint)
+              }
+
+              private fun hit(x: Float, y: Float): Int {
+                  val cx = floatArrayOf(rect.left, rect.right, rect.left, rect.right)
+                  val cy = floatArrayOf(rect.top, rect.top, rect.bottom, rect.bottom)
+                  var best = -1
+                  var bestD = hitRadius
+                  for (i in 0..3) {
+                      val d = Math.hypot((x - cx[i]).toDouble(), (y - cy[i]).toDouble()).toFloat()
+                      if (d < bestD) {
+                          bestD = d
+                          best = i
+                      }
+                  }
+                  if (best >= 0) return 2 + best
+                  return if (rect.contains(x, y)) 1 else 0
+              }
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  when (e.actionMasked) {
+                      MotionEvent.ACTION_DOWN -> {
+                          lastX = e.x
+                          lastY = e.y
+                          mode = hit(e.x, e.y)
+                      }
+                      MotionEvent.ACTION_MOVE -> {
+                          val dx = e.x - lastX
+                          val dy = e.y - lastY
+                          lastX = e.x
+                          lastY = e.y
+                          val vw = width.toFloat()
+                          val vh = height.toFloat()
+                          when (mode) {
+                              1 -> {
+                                  val w = rect.width()
+                                  val h = rect.height()
+                                  val l = clamp(rect.left + dx, 0f, vw - w)
+                                  val t = clamp(rect.top + dy, 0f, vh - h)
+                                  rect.set(l, t, l + w, t + h)
+                              }
+                              2 -> {
+                                  rect.left = clamp(rect.left + dx, 0f, rect.right - minSize)
+                                  rect.top = clamp(rect.top + dy, 0f, rect.bottom - minSize)
+                              }
+                              3 -> {
+                                  rect.right = clamp(rect.right + dx, rect.left + minSize, vw)
+                                  rect.top = clamp(rect.top + dy, 0f, rect.bottom - minSize)
+                              }
+                              4 -> {
+                                  rect.left = clamp(rect.left + dx, 0f, rect.right - minSize)
+                                  rect.bottom = clamp(rect.bottom + dy, rect.top + minSize, vh)
+                              }
+                              5 -> {
+                                  rect.right = clamp(rect.right + dx, rect.left + minSize, vw)
+                                  rect.bottom = clamp(rect.bottom + dy, rect.top + minSize, vh)
+                              }
+                          }
+                          if (mode != 0) {
+                              invalidate()
+                              onChange?.invoke()
+                          }
+                      }
+                      MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                          mode = 0
+                      }
+                  }
+                  return true
               }
           }
           EOF
@@ -651,4 +1093,3 @@ jobs:
         run: |
           cp app/build/outputs/apk/debug/app-debug.apk ImageClicker.apk
           gh release create "v${{ github.run_number }}" ImageClicker.apk --title "Image Clicker v${{ github.run_number }}" --notes "APK siap install"
-

@@ -136,6 +136,7 @@ jobs:
           import org.opencv.core.Core
           import org.opencv.core.CvType
           import org.opencv.core.Mat
+          import org.opencv.core.MatOfDouble
           import org.opencv.imgproc.Imgproc
           import java.io.File
           import java.io.FileOutputStream
@@ -491,42 +492,67 @@ jobs:
                   panel?.visibility = View.VISIBLE
               }
 
+              private fun stdOf(g: Mat): Double {
+                  val mean = MatOfDouble()
+                  val std = MatOfDouble()
+                  Core.meanStdDev(g, mean, std)
+                  val v = std.get(0, 0)[0]
+                  mean.release()
+                  std.release()
+                  return v
+              }
+
               private fun confirmSelection(sel: SelectionView) {
                   val r = sel.screenRect()
                   val frame = frozenFrame
-                  if (frame != null) {
-                      val x = r[0].coerceIn(0, frame.cols() - 1)
-                      val y = r[1].coerceIn(0, frame.rows() - 1)
-                      val cw = minOf(r[2], frame.cols() - x)
-                      val ch = minOf(r[3], frame.rows() - y)
-                      if (cw >= 8 && ch >= 8) {
-                          try {
-                              val roi = Mat(frame, org.opencv.core.Rect(x, y, cw, ch))
-                              val copy = roi.clone()
-                              val bmp = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
-                              Utils.matToBitmap(copy, bmp)
-                              roi.release()
-                              copy.release()
-                              val dir = File(filesDir, "templates")
-                              dir.mkdirs()
-                              val out = FileOutputStream(File(dir, "t_" + System.currentTimeMillis() + ".png"))
-                              bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-                              out.close()
-                              needReload = true
-                              toast("Target ditambahkan (" + cw + " x " + ch + "). Tekan Mulai.")
-                          } catch (e: Exception) {
-                              toast("Gagal menyimpan: " + e.message)
-                          }
-                      } else {
-                          toast("Area terlalu kecil")
+                  if (frame == null) {
+                      endSelection()
+                      return
+                  }
+                  val x = r[0].coerceIn(0, frame.cols() - 1)
+                  val y = r[1].coerceIn(0, frame.rows() - 1)
+                  val cw = minOf(r[2], frame.cols() - x)
+                  val ch = minOf(r[3], frame.rows() - y)
+                  if (cw < 8 || ch < 8) {
+                      toast("Area terlalu kecil, perbesar sedikit")
+                      return
+                  }
+                  try {
+                      val roi = Mat(frame, org.opencv.core.Rect(x, y, cw, ch))
+                      val copy = roi.clone()
+                      roi.release()
+                      val g = Mat()
+                      Imgproc.cvtColor(copy, g, Imgproc.COLOR_RGBA2GRAY)
+                      val sd = stdOf(g)
+                      g.release()
+                      if (sd < 5.0) {
+                          copy.release()
+                          toast("Area terlalu polos (warnanya seragam). Perbesar kotak sampai mencakup bagian yang berbeda, misalnya teks atau ikon.")
+                          return
                       }
+                      val bmp = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
+                      Utils.matToBitmap(copy, bmp)
+                      copy.release()
+                      val dir = File(filesDir, "templates")
+                      dir.mkdirs()
+                      val name = "t_" + System.currentTimeMillis() + "_" + x + "_" + y + ".png"
+                      val out = FileOutputStream(File(dir, name))
+                      bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                      out.close()
+                      needReload = true
+                      toast("Target ditambahkan (" + cw + " x " + ch + "). Tekan Mulai.")
+                  } catch (e: Exception) {
+                      toast("Gagal menyimpan: " + e.message)
                   }
                   endSelection()
               }
 
               // ---------- Loop baca layar + cocokkan gambar ----------
 
-              private class Tpl(val full: Mat, val small: Mat?)
+              // ox, oy = posisi asli saat dipilih (-1 jika tidak diketahui)
+              private class Tpl(val full: Mat, val small: Mat?, val ox: Int, val oy: Int, val flat: Boolean)
+
+              private class Hit(val score: Double, val x: Double, val y: Double)
 
               private val scale = 0.5
 
@@ -540,15 +566,73 @@ jobs:
                       val g = Mat()
                       Imgproc.cvtColor(rgba, g, Imgproc.COLOR_RGBA2GRAY)
                       rgba.release()
+
+                      val parts = f.nameWithoutExtension.split("_")
+                      var ox = -1
+                      var oy = -1
+                      if (parts.size >= 4) {
+                          ox = parts[2].toIntOrNull() ?: -1
+                          oy = parts[3].toIntOrNull() ?: -1
+                      }
+                      val flat = stdOf(g) < 5.0
+
+                      // Hanya gambar yang cukup besar yang diperkecil; gambar kecil dicocokkan di resolusi penuh.
                       var small: Mat? = null
-                      if (minOf(g.cols(), g.rows()) * scale >= 16.0) {
+                      if (!flat && minOf(g.cols(), g.rows()) >= 120) {
                           val sm = Mat()
                           Imgproc.resize(g, sm, org.opencv.core.Size(), scale, scale, Imgproc.INTER_AREA)
                           small = sm
                       }
-                      list.add(Tpl(g, small))
+                      list.add(Tpl(g, small, ox, oy, flat))
                   }
                   return list
+              }
+
+              private fun matchOne(src: Mat, tm: Mat): Hit? {
+                  if (tm.cols() > src.cols() || tm.rows() > src.rows()) return null
+                  val res = Mat()
+                  Imgproc.matchTemplate(src, tm, res, Imgproc.TM_CCOEFF_NORMED)
+                  val mm = Core.minMaxLoc(res)
+                  res.release()
+                  return Hit(mm.maxVal, mm.maxLoc.x, mm.maxLoc.y)
+              }
+
+              private fun matchRegion(src: Mat, tm: Mat, x0: Int, y0: Int, x1: Int, y1: Int): Hit? {
+                  if (x1 - x0 < tm.cols() || y1 - y0 < tm.rows()) return null
+                  val roi = src.submat(y0, y1, x0, x1)
+                  val hit = matchOne(roi, tm)
+                  roi.release()
+                  if (hit == null) return null
+                  return Hit(hit.score, hit.x + x0, hit.y + y0)
+              }
+
+              private fun findTpl(gray: Mat, grayS: Mat, t: Tpl, radius: Int, threshold: Double): Hit? {
+                  val tw = t.full.cols()
+                  val th = t.full.rows()
+
+                  // Pencarian dibatasi di sekitar posisi asli (jika diatur)
+                  if (radius > 0 && t.ox >= 0) {
+                      val x0 = maxOf(0, t.ox - radius)
+                      val y0 = maxOf(0, t.oy - radius)
+                      val x1 = minOf(gray.cols(), t.ox + tw + radius)
+                      val y1 = minOf(gray.rows(), t.oy + th + radius)
+                      return matchRegion(gray, t.full, x0, y0, x1, y1)
+                  }
+
+                  val small = t.small
+                  if (small == null) return matchOne(gray, t.full)
+
+                  // Tahap 1: cari kasar di gambar kecil. Tahap 2: perhalus di resolusi penuh.
+                  val coarse = matchOne(grayS, small) ?: return null
+                  val cx = (coarse.x / scale).toInt()
+                  val cy = (coarse.y / scale).toInt()
+                  if (coarse.score < threshold - 0.2) return Hit(coarse.score, cx.toDouble(), cy.toDouble())
+                  val m = 12
+                  return matchRegion(
+                      gray, t.full,
+                      maxOf(0, cx - m), maxOf(0, cy - m),
+                      minOf(gray.cols(), cx + tw + m), minOf(gray.rows(), cy + th + m)
+                  )
               }
 
               private fun loop(ir: ImageReader, w: Int, h: Int) {
@@ -556,6 +640,7 @@ jobs:
                   var threshold = 0.85
                   var interval = 300L
                   var cooldown = 1500L
+                  var radius = 0
                   var tpls = ArrayList<Tpl>()
                   var tplNext = LongArray(0)
                   var scores = DoubleArray(0)
@@ -593,6 +678,7 @@ jobs:
                               threshold = prefs.getFloat("threshold", 0.85f).toDouble()
                               interval = prefs.getLong("interval", 300L)
                               cooldown = prefs.getLong("cooldown", 1500L)
+                              radius = prefs.getLong("radius", 0L).toInt()
                               for (t in tpls) {
                                   t.full.release()
                                   t.small?.release()
@@ -627,19 +713,15 @@ jobs:
                                       for (i in tpls.indices) {
                                           if (now < tplNext[i]) continue
                                           val t = tpls[i]
-                                          val small = t.small
-                                          val src = if (small != null) grayS else gray
-                                          val tm = small ?: t.full
-                                          if (tm.cols() > src.cols() || tm.rows() > src.rows()) continue
-                                          val res = Mat()
-                                          Imgproc.matchTemplate(src, tm, res, Imgproc.TM_CCOEFF_NORMED)
-                                          val mm = Core.minMaxLoc(res)
-                                          res.release()
-                                          scores[i] = mm.maxVal
-                                          if (pick < 0 && mm.maxVal >= threshold) {
-                                              val k = if (small != null) scale else 1.0
-                                              pickX = ((mm.maxLoc.x + tm.cols() / 2.0) / k).toFloat()
-                                              pickY = ((mm.maxLoc.y + tm.rows() / 2.0) / k).toFloat()
+                                          if (t.flat) {
+                                              scores[i] = 0.0
+                                              continue
+                                          }
+                                          val hit = findTpl(gray, grayS, t, radius, threshold) ?: continue
+                                          scores[i] = hit.score
+                                          if (pick < 0 && hit.score >= threshold) {
+                                              pickX = (hit.x + t.full.cols() / 2.0).toFloat()
+                                              pickY = (hit.y + t.full.rows() / 2.0).toFloat()
                                               pick = i
                                           }
                                       }
@@ -655,7 +737,11 @@ jobs:
                                       for (i in scores.indices) {
                                           if (i > 0) sb.append("   ")
                                           sb.append("T").append(i + 1).append(": ")
-                                          sb.append(String.format("%.2f", scores[i]))
+                                          if (tpls[i].flat) {
+                                              sb.append("polos")
+                                          } else {
+                                              sb.append(String.format("%.2f", scores[i]))
+                                          }
                                       }
                                       val txt = sb.toString()
                                       if (txt != lastText) {
@@ -782,6 +868,7 @@ jobs:
               private lateinit var edThreshold: EditText
               private lateinit var edInterval: EditText
               private lateinit var edCooldown: EditText
+              private lateinit var edRadius: EditText
 
               private val reqCapture = 12
               private val reqNotif = 13
@@ -856,6 +943,10 @@ jobs:
                   edCooldown = makeField(prefs.getLong("cooldown", 1500L).toString())
                   root.addView(edCooldown)
 
+                  root.addView(makeLabel("Radius pencarian dari posisi asli (piksel). 0 = seluruh layar. Isi mis. 200 jika klik salah ke benda lain yang mirip."))
+                  edRadius = makeField(prefs.getLong("radius", 0L).toString())
+                  root.addView(edRadius)
+
                   root.addView(makeButton("3. BUKA PANEL MELAYANG") { startPanel() })
                   root.addView(makeButton("Tutup panel") {
                       stopService(Intent(this, CaptureService::class.java))
@@ -875,6 +966,7 @@ jobs:
                       "• Tekan ▶ Mulai. Gambar target akan diketuk hanya saat muncul di layar.\n" +
                       "• Saat berjalan, panel menampilkan skor kemiripan tiap target (T1, T2, ...). Klik terjadi jika skor di atas nilai Kemiripan.\n" +
                       "• Geser panel menjauh dari gambar target agar tidak menutupinya.\n" +
+                      "• Kotak target jangan terlalu polos; sertakan teks/ikon. Jika muncul \"polos\" di panel, ambil ulang dengan kotak lebih besar.\n" +
                       "• Tekan ■ Stop untuk berhenti, ✕ untuk menutup panel.\n" +
                       "• Pindahkan panel dengan menggeser tombol ☰."
                   root.addView(help)
@@ -901,10 +993,12 @@ jobs:
                   val t = edThreshold.text.toString().toDoubleOrNull()?.toFloat() ?: 0.85f
                   val iv = edInterval.text.toString().toDoubleOrNull()?.toLong() ?: 300L
                   val cd = edCooldown.text.toString().toDoubleOrNull()?.toLong() ?: 1500L
+                  val rd = edRadius.text.toString().toDoubleOrNull()?.toLong() ?: 0L
                   getSharedPreferences("cfg2", Context.MODE_PRIVATE).edit()
                       .putFloat("threshold", t.coerceIn(0.3f, 0.99f))
                       .putLong("interval", iv.coerceAtLeast(100L))
                       .putLong("cooldown", cd.coerceAtLeast(0L))
+                      .putLong("radius", rd.coerceAtLeast(0L))
                       .apply()
 
                   if (CaptureService.running) {
@@ -960,7 +1054,7 @@ jobs:
               var onChange: (() -> Unit)? = null
 
               private val density = context.resources.displayMetrics.density
-              private val minSize = 24f * density
+              private val minSize = 14f * density
               private val hitRadius = 44f * density
               private val teal = 0xFF1DE9B6.toInt()
 
@@ -1028,7 +1122,7 @@ jobs:
                   val cx = floatArrayOf(rect.left, rect.right, rect.left, rect.right)
                   val cy = floatArrayOf(rect.top, rect.top, rect.bottom, rect.bottom)
                   var best = -1
-                  var bestD = hitRadius
+                  var bestD = Float.MAX_VALUE
                   for (i in 0..3) {
                       val d = Math.hypot((x - cx[i]).toDouble(), (y - cy[i]).toDouble()).toFloat()
                       if (d < bestD) {
@@ -1036,8 +1130,16 @@ jobs:
                           best = i
                       }
                   }
-                  if (best >= 0) return 2 + best
-                  return if (rect.contains(x, y)) 1 else 0
+                  val inside = rect.contains(x, y)
+                  // Di dalam kotak: zona sudut dibatasi supaya kotak kecil tetap bisa digeser.
+                  // Di luar kotak: sudut bisa ditarik dari area sekitarnya.
+                  val zone = if (inside) {
+                      minOf(hitRadius, minOf(rect.width(), rect.height()) / 3f)
+                  } else {
+                      hitRadius
+                  }
+                  if (best >= 0 && bestD <= zone) return 2 + best
+                  return if (inside) 1 else 0
               }
 
               override fun onTouchEvent(e: MotionEvent): Boolean {

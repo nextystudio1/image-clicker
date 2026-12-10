@@ -174,6 +174,7 @@ jobs:
 
               private var panel: View? = null
               private var playBtn: TextView? = null
+              private var panelLp: WindowManager.LayoutParams? = null
               private var scoreText: TextView? = null
               private val ui = Handler(Looper.getMainLooper())
               private var selRoot: View? = null
@@ -274,7 +275,7 @@ jobs:
                   showPanel()
                   running = true
                   alive = true
-                  val t = Thread { loop(ir, w, h) }
+                  val t = Thread { loop(ir, w, h, dm.densityDpi) }
                   worker = t
                   t.start()
               }
@@ -354,6 +355,21 @@ jobs:
 
                   wm.addView(box, lp)
                   panel = box
+                  panelLp = lp
+              }
+
+              private fun onScreenRotated() {
+                  if (selRoot != null) endSelection()
+                  val p = panel
+                  val lp = panelLp
+                  if (p != null && lp != null) {
+                      lp.x = dp(16)
+                      lp.y = dp(60)
+                      try {
+                          wm.updateViewLayout(p, lp)
+                      } catch (e: Exception) {
+                      }
+                  }
               }
 
               private fun templateCount(): Int {
@@ -513,34 +529,30 @@ jobs:
                   val y = r[1].coerceIn(0, frame.rows() - 1)
                   val cw = minOf(r[2], frame.cols() - x)
                   val ch = minOf(r[3], frame.rows() - y)
-                  if (cw < 8 || ch < 8) {
-                      toast("Area terlalu kecil, perbesar sedikit")
+                  if (cw < 2 || ch < 2) {
+                      toast("Kotak terlalu kecil (minimal 2 piksel)")
                       return
                   }
                   try {
                       val roi = Mat(frame, org.opencv.core.Rect(x, y, cw, ch))
                       val copy = roi.clone()
                       roi.release()
-                      val g = Mat()
-                      Imgproc.cvtColor(copy, g, Imgproc.COLOR_RGBA2GRAY)
-                      val sd = stdOf(g)
-                      g.release()
-                      if (sd < 5.0) {
-                          copy.release()
-                          toast("Area terlalu polos (warnanya seragam). Perbesar kotak sampai mencakup bagian yang berbeda, misalnya teks atau ikon.")
-                          return
-                      }
                       val bmp = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
                       Utils.matToBitmap(copy, bmp)
                       copy.release()
                       val dir = File(filesDir, "templates")
                       dir.mkdirs()
-                      val name = "t_" + System.currentTimeMillis() + "_" + x + "_" + y + ".png"
+                      val name = "t_" + System.currentTimeMillis() + "_" + x + "_" + y + "_" + frame.cols() + ".png"
                       val out = FileOutputStream(File(dir, name))
                       bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
                       out.close()
                       needReload = true
-                      toast("Target ditambahkan (" + cw + " x " + ch + "). Tekan Mulai.")
+                      val note = if (minOf(cw, ch) < 48 || cw * ch < 3000) {
+                          " Target kecil: dicari di sekitar posisi ini."
+                      } else {
+                          ""
+                      }
+                      toast("Target ditambahkan (" + cw + " x " + ch + ")." + note + " Tekan Mulai.")
                   } catch (e: Exception) {
                       toast("Gagal menyimpan: " + e.message)
                   }
@@ -549,8 +561,17 @@ jobs:
 
               // ---------- Loop baca layar + cocokkan gambar ----------
 
-              // ox, oy = posisi asli saat dipilih (-1 jika tidak diketahui)
-              private class Tpl(val full: Mat, val small: Mat?, val ox: Int, val oy: Int, val flat: Boolean)
+              // ox, oy, ow = posisi & lebar layar saat dipilih (-1 jika tidak diketahui).
+              // weak = target kecil atau polos: dicocokkan lewat warna di sekitar posisi aslinya.
+              private class Tpl(
+                  val full: Mat,
+                  val small: Mat?,
+                  val rgb: Mat?,
+                  val ox: Int,
+                  val oy: Int,
+                  val ow: Int,
+                  val weak: Boolean
+              )
 
               private class Hit(val score: Double, val x: Double, val y: Double)
 
@@ -565,25 +586,35 @@ jobs:
                       Utils.bitmapToMat(bmp, rgba)
                       val g = Mat()
                       Imgproc.cvtColor(rgba, g, Imgproc.COLOR_RGBA2GRAY)
-                      rgba.release()
 
                       val parts = f.nameWithoutExtension.split("_")
                       var ox = -1
                       var oy = -1
-                      if (parts.size >= 4) {
+                      var ow = -1
+                      if (parts.size >= 5) {
                           ox = parts[2].toIntOrNull() ?: -1
                           oy = parts[3].toIntOrNull() ?: -1
+                          ow = parts[4].toIntOrNull() ?: -1
                       }
-                      val flat = stdOf(g) < 5.0
 
-                      // Hanya gambar yang cukup besar yang diperkecil; gambar kecil dicocokkan di resolusi penuh.
+                      val flat = stdOf(g) < 5.0
+                      val weak = flat || minOf(g.cols(), g.rows()) < 48 || g.cols() * g.rows() < 3000
+                      var rgb: Mat? = null
+                      if (weak) {
+                          val c = Mat()
+                          Imgproc.cvtColor(rgba, c, Imgproc.COLOR_RGBA2RGB)
+                          rgb = c
+                      }
+                      rgba.release()
+
+                      // Hanya gambar yang cukup besar yang diperkecil untuk pencarian cepat.
                       var small: Mat? = null
-                      if (!flat && minOf(g.cols(), g.rows()) >= 120) {
+                      if (!weak && minOf(g.cols(), g.rows()) >= 120) {
                           val sm = Mat()
                           Imgproc.resize(g, sm, org.opencv.core.Size(), scale, scale, Imgproc.INTER_AREA)
                           small = sm
                       }
-                      list.add(Tpl(g, small, ox, oy, flat))
+                      list.add(Tpl(g, small, rgb, ox, oy, ow, weak))
                   }
                   return list
               }
@@ -606,12 +637,43 @@ jobs:
                   return Hit(hit.score, hit.x + x0, hit.y + y0)
               }
 
-              private fun findTpl(gray: Mat, grayS: Mat, t: Tpl, radius: Int, threshold: Double): Hit? {
+              // Pencocokan berbasis warna (selisih rata-rata). Cocok untuk area kecil atau polos.
+              private fun matchWeak(rgb: Mat, tm: Mat, x0: Int, y0: Int, x1: Int, y1: Int): Hit? {
+                  if (x1 - x0 < tm.cols() || y1 - y0 < tm.rows()) return null
+                  val roi = rgb.submat(y0, y1, x0, x1)
+                  val res = Mat()
+                  Imgproc.matchTemplate(roi, tm, res, Imgproc.TM_SQDIFF)
+                  val mm = Core.minMaxLoc(res)
+                  res.release()
+                  roi.release()
+                  val n = tm.cols() * tm.rows() * 3.0
+                  val rmse = Math.sqrt(Math.max(0.0, mm.minVal) / n)
+                  var score = 1.0 - rmse / 128.0
+                  if (score < 0.0) score = 0.0
+                  if (score > 1.0) score = 1.0
+                  return Hit(score, mm.minLoc.x + x0, mm.minLoc.y + y0)
+              }
+
+              private fun findTpl(gray: Mat, grayS: Mat, rgb: Mat?, t: Tpl, radius: Int, threshold: Double): Hit? {
                   val tw = t.full.cols()
                   val th = t.full.rows()
 
+                  if (t.weak) {
+                      val tm = t.rgb ?: return null
+                      if (rgb == null) return null
+                      val m = if (radius > 0) radius else 80
+                      if (t.ox >= 0 && t.ow == rgb.cols()) {
+                          return matchWeak(
+                              rgb, tm,
+                              maxOf(0, t.ox - m), maxOf(0, t.oy - m),
+                              minOf(rgb.cols(), t.ox + tw + m), minOf(rgb.rows(), t.oy + th + m)
+                          )
+                      }
+                      return matchWeak(rgb, tm, 0, 0, rgb.cols(), rgb.rows())
+                  }
+
                   // Pencarian dibatasi di sekitar posisi asli (jika diatur)
-                  if (radius > 0 && t.ox >= 0) {
+                  if (radius > 0 && t.ox >= 0 && t.ow == gray.cols()) {
                       val x0 = maxOf(0, t.ox - radius)
                       val y0 = maxOf(0, t.oy - radius)
                       val x1 = minOf(gray.cols(), t.ox + tw + radius)
@@ -635,7 +697,11 @@ jobs:
                   )
               }
 
-              private fun loop(ir: ImageReader, w: Int, h: Int) {
+              private fun loop(ir0: ImageReader, w0: Int, h0: Int, dpi: Int) {
+                  var ir = ir0
+                  var w = w0
+                  var h = h0
+                  var nextSizeCheck = 0L
                   val prefs = getSharedPreferences("cfg2", Context.MODE_PRIVATE)
                   var threshold = 0.85
                   var interval = 300L
@@ -646,9 +712,35 @@ jobs:
                   var scores = DoubleArray(0)
                   var lastText = ""
                   var nextMatch = 0L
+                  var hasWeak = false
 
                   try {
                       while (alive) {
+                          // Ikuti rotasi layar: ubah ukuran rekaman jika layar berputar
+                          val tNow = SystemClock.elapsedRealtime()
+                          if (tNow >= nextSizeCheck) {
+                              nextSizeCheck = tNow + 400L
+                              val dm = DisplayMetrics()
+                              wm.defaultDisplay.getRealMetrics(dm)
+                              if (dm.widthPixels != w || dm.heightPixels != h) {
+                                  val nir = ImageReader.newInstance(dm.widthPixels, dm.heightPixels, PixelFormat.RGBA_8888, 2)
+                                  vdisplay?.resize(dm.widthPixels, dm.heightPixels, dpi)
+                                  vdisplay?.setSurface(nir.surface)
+                                  val old = ir
+                                  reader = nir
+                                  ir = nir
+                                  try { old.close() } catch (e: Exception) { }
+                                  w = dm.widthPixels
+                                  h = dm.heightPixels
+                                  synchronized(lock) {
+                                      latestRgba?.release()
+                                      latestRgba = null
+                                  }
+                                  needReload = true
+                                  ui.post { onScreenRotated() }
+                              }
+                          }
+
                           val img = ir.acquireLatestImage()
                           if (img != null) {
                               try {
@@ -682,8 +774,10 @@ jobs:
                               for (t in tpls) {
                                   t.full.release()
                                   t.small?.release()
+                                  t.rgb?.release()
                               }
                               tpls = loadTemplates()
+                              hasWeak = tpls.any { it.weak }
                               tplNext = LongArray(tpls.size)
                               scores = DoubleArray(tpls.size)
                               lastText = ""
@@ -694,6 +788,7 @@ jobs:
                               val now = SystemClock.elapsedRealtime()
                               if (now >= nextMatch) {
                                   nextMatch = now + interval
+                                  var rgb: Mat? = null
                                   val gray: Mat? = synchronized(lock) {
                                       val src = latestRgba
                                       if (src == null) {
@@ -701,6 +796,11 @@ jobs:
                                       } else {
                                           val g = Mat()
                                           Imgproc.cvtColor(src, g, Imgproc.COLOR_RGBA2GRAY)
+                                          if (hasWeak) {
+                                              val c = Mat()
+                                              Imgproc.cvtColor(src, c, Imgproc.COLOR_RGBA2RGB)
+                                              rgb = c
+                                          }
                                           g
                                       }
                                   }
@@ -713,11 +813,7 @@ jobs:
                                       for (i in tpls.indices) {
                                           if (now < tplNext[i]) continue
                                           val t = tpls[i]
-                                          if (t.flat) {
-                                              scores[i] = 0.0
-                                              continue
-                                          }
-                                          val hit = findTpl(gray, grayS, t, radius, threshold) ?: continue
+                                          val hit = findTpl(gray, grayS, rgb, t, radius, threshold) ?: continue
                                           scores[i] = hit.score
                                           if (pick < 0 && hit.score >= threshold) {
                                               pickX = (hit.x + t.full.cols() / 2.0).toFloat()
@@ -727,6 +823,7 @@ jobs:
                                       }
                                       gray.release()
                                       grayS.release()
+                                      rgb?.release()
                                       if (pick >= 0) {
                                           ClickerService.instance?.tap(pickX, pickY)
                                           val t2 = SystemClock.elapsedRealtime()
@@ -737,11 +834,7 @@ jobs:
                                       for (i in scores.indices) {
                                           if (i > 0) sb.append("   ")
                                           sb.append("T").append(i + 1).append(": ")
-                                          if (tpls[i].flat) {
-                                              sb.append("polos")
-                                          } else {
-                                              sb.append(String.format("%.2f", scores[i]))
-                                          }
+                                          sb.append(String.format("%.2f", scores[i]))
                                       }
                                       val txt = sb.toString()
                                       if (txt != lastText) {
@@ -761,6 +854,7 @@ jobs:
                       for (t in tpls) {
                           t.full.release()
                           t.small?.release()
+                          t.rgb?.release()
                       }
                   }
               }
@@ -966,7 +1060,7 @@ jobs:
                       "• Tekan ▶ Mulai. Gambar target akan diketuk hanya saat muncul di layar.\n" +
                       "• Saat berjalan, panel menampilkan skor kemiripan tiap target (T1, T2, ...). Klik terjadi jika skor di atas nilai Kemiripan.\n" +
                       "• Geser panel menjauh dari gambar target agar tidak menutupinya.\n" +
-                      "• Kotak target jangan terlalu polos; sertakan teks/ikon. Jika muncul \"polos\" di panel, ambil ulang dengan kotak lebih besar.\n" +
+                      "• Kotak boleh sangat kecil. Ketuk di dekat kotak kecil untuk memindahkannya ke titik itu, lalu geser; tarik dari luar sudutnya untuk mengubah ukuran. Target kecil dicari di sekitar posisi asalnya.\n" +
                       "• Tekan ■ Stop untuk berhenti, ✕ untuk menutup panel.\n" +
                       "• Pindahkan panel dengan menggeser tombol ☰."
                   root.addView(help)
@@ -1054,8 +1148,9 @@ jobs:
               var onChange: (() -> Unit)? = null
 
               private val density = context.resources.displayMetrics.density
-              private val minSize = 14f * density
+              private val minSize = 4f
               private val hitRadius = 44f * density
+              private val outerRadius = 22f * density
               private val teal = 0xFF1DE9B6.toInt()
 
               private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -1131,15 +1226,18 @@ jobs:
                       }
                   }
                   val inside = rect.contains(x, y)
-                  // Di dalam kotak: zona sudut dibatasi supaya kotak kecil tetap bisa digeser.
-                  // Di luar kotak: sudut bisa ditarik dari area sekitarnya.
+                  // Di dalam kotak: zona sudut dibatasi agar bagian tengah tetap bisa menggeser.
+                  // Di luar kotak: tarik dekat sudut untuk mengubah ukuran.
                   val zone = if (inside) {
                       minOf(hitRadius, minOf(rect.width(), rect.height()) / 3f)
                   } else {
-                      hitRadius
+                      outerRadius
                   }
                   if (best >= 0 && bestD <= zone) return 2 + best
-                  return if (inside) 1 else 0
+                  if (inside) return 1
+                  // Kotak kecil: sentuh di mana saja untuk memindahkan kotak ke titik itu.
+                  if (minOf(rect.width(), rect.height()) < 80f * density) return 6
+                  return 0
               }
 
               override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -1148,6 +1246,16 @@ jobs:
                           lastX = e.x
                           lastY = e.y
                           mode = hit(e.x, e.y)
+                          if (mode == 6) {
+                              val bw = rect.width()
+                              val bh = rect.height()
+                              val l = clamp(e.x - bw / 2f, 0f, width.toFloat() - bw)
+                              val t = clamp(e.y - bh / 2f, 0f, height.toFloat() - bh)
+                              rect.set(l, t, l + bw, t + bh)
+                              mode = 1
+                              invalidate()
+                              onChange?.invoke()
+                          }
                       }
                       MotionEvent.ACTION_MOVE -> {
                           val dx = e.x - lastX
